@@ -96,7 +96,7 @@ dependencies = [
 
 [[package]]
 name = "catboost-webgpu"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "bytemuck",
  "futures",

@@ -115,7 +115,7 @@ class Pool:
                         mapping = self._cat_mappings[idx]
                         codes = np.array([float(mapping.get(val, 0)) for val in str_vals], dtype=np.float32)
                     else:
-                        uniques = pd.unique(str_vals)
+                        uniques = np.unique(str_vals)  # np.unique: str_vals is a plain Python list (pd.unique would raise TypeError)
                         mapping = {val: i for i, val in enumerate(uniques)}
                         self._cat_mappings[idx] = mapping
                         codes = np.array([float(mapping[val]) for val in str_vals], dtype=np.float32)

@@ -18,7 +18,7 @@ from catboost_webgpu.pool import Pool
 from catboost_webgpu.ranker import CatBoostRanker
 from catboost_webgpu.regressor import CatBoostRegressor
 
-__version__ = "0.1.0"
+__version__ = "0.1.2"
 
 
 def train(

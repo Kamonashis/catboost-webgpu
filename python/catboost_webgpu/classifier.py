@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+import json
+import os
 import numpy as np
 
 try:
@@ -230,3 +232,171 @@ class CatBoostClassifier(CatBoost, ClassifierMixin):
         """Calculates accuracy score on X given y."""
         preds = self.predict(X)
         return accuracy_score(y, preds, sample_weight=sample_weight)
+
+    # ------------------------------------------------------------------
+    # Persistence.
+    #
+    # The native model file carries the trees and feature names, but not the
+    # classifier's Python-side state (classes_, one-vs-rest layout, categorical
+    # feature indices/mappings). We persist that state in a JSON sidecar
+    # ("<fname>.meta.json") written next to the model file, leaving the CBM
+    # binary format untouched.
+    # ------------------------------------------------------------------
+
+    _META_FORMAT = "catboost_webgpu_estimator_meta"
+
+    def _sidecar_path(self, fname: str) -> str:
+        return f"{fname}.meta.json"
+
+    def _write_sidecar(self, fname: str, is_multiclass: bool, parts: Optional[List[str]] = None) -> None:
+        payload: Dict[str, Any] = {
+            "format": self._META_FORMAT,
+            "version": 1,
+            "estimator": "CatBoostClassifier",
+            "is_multiclass": is_multiclass,
+            "classes": np.asarray(self.classes_).tolist(),
+            "classes_dtype": str(np.asarray(self.classes_).dtype),
+            "cat_features": [int(c) for c in (getattr(self, "cat_features_", None) or [])],
+            "cat_mappings": {
+                str(idx): {str(k): int(v) for k, v in mapping.items()}
+                for idx, mapping in (getattr(self, "cat_mappings_", None) or {}).items()
+            },
+        }
+        if is_multiclass:
+            payload["parts"] = list(parts or [])
+        with open(self._sidecar_path(fname), "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2, sort_keys=True)
+
+    @classmethod
+    def _read_sidecar(cls, fname: str) -> Optional[Dict[str, Any]]:
+        path = f"{fname}.meta.json"
+        if not os.path.isfile(path):
+            return None
+        with open(path, "r", encoding="utf-8") as fh:
+            meta = json.load(fh)
+        if not isinstance(meta, dict) or meta.get("format") != cls._META_FORMAT:
+            raise ValueError(f"Sidecar file {path} is not a valid catboost_webgpu metadata file")
+        return meta
+
+    def _restore_classes(self, meta: Dict[str, Any]) -> None:
+        values = meta.get("classes", [])
+        dtype_str = meta.get("classes_dtype")
+        if dtype_str:
+            try:
+                self.classes_ = np.array(values, dtype=np.dtype(dtype_str))
+                return
+            except (TypeError, ValueError):
+                pass  # fall through to value-based reconstruction
+        if values and all(isinstance(v, str) for v in values):
+            self.classes_ = np.array(values)
+        else:
+            self.classes_ = np.array(values, dtype=np.float32)
+
+    def _restore_cat_state(self, meta: Dict[str, Any]) -> None:
+        self.cat_features_ = [int(c) for c in (meta.get("cat_features") or [])]
+        self.cat_mappings_ = {
+            int(idx): {k: int(v) for k, v in mapping.items()}
+            for idx, mapping in (meta.get("cat_mappings") or {}).items()
+        }
+
+    @staticmethod
+    def _find_orphan_parts(fname: str) -> List[str]:
+        base_dir = os.path.dirname(os.path.abspath(fname))
+        prefix = f"{os.path.basename(fname)}.part_"
+        try:
+            entries = os.listdir(base_dir)
+        except OSError:
+            return []
+        return sorted(e for e in entries if e.startswith(prefix))
+
+    def save_model(self, fname: str, format: str = "cbm") -> None:
+        """Saves the classifier to disk in 'cbm' or 'json' format.
+
+        Multiclass (one-vs-rest) models are saved as part files
+        "<fname>.part_<i>.<format>" plus a "<fname>.meta.json" sidecar that
+        records the class list and part layout. Binary models save the single
+        native model to "<fname>" plus the sidecar.
+        """
+        if self._is_multiclass:
+            if not self._ovr_models:
+                raise RuntimeError("CatBoostClassifier is not fitted yet")
+            base_dir = os.path.dirname(os.path.abspath(fname))
+            stem = os.path.basename(fname)
+            parts: List[str] = []
+            for i, part in enumerate(self._ovr_models):
+                part_name = f"{stem}.part_{i}.{format}"
+                part.save_model(os.path.join(base_dir, part_name), format)
+                parts.append(part_name)
+            self._write_sidecar(fname, is_multiclass=True, parts=parts)
+        else:
+            if not self.is_fitted_ or self._model is None:
+                raise RuntimeError("CatBoost model is not fitted yet")
+            self._model.save_model(fname, format)
+            self._write_sidecar(fname, is_multiclass=False)
+
+    def load_model(self, fname: str, format: str = "cbm") -> "CatBoostClassifier":
+        """Loads a classifier saved by save_model (native file + sidecar).
+
+        If the "<fname>.meta.json" sidecar is present, the full Python-side
+        state (classes_, OvR layout, categorical mappings) is restored.
+        Without a sidecar the file is treated as a single binary-class model
+        with the conventional classes [0.0, 1.0].
+        """
+        meta = self._read_sidecar(fname)
+        if meta is not None:
+            self._restore_classes(meta)
+            self._restore_cat_state(meta)
+            if meta.get("is_multiclass"):
+                self._is_multiclass = True
+                self._model = None
+                parts = meta.get("parts") or []
+                if not parts:
+                    raise ValueError(
+                        f"Sidecar {self._sidecar_path(fname)} declares a multiclass "
+                        "model but lists no part files"
+                    )
+                base_dir = os.path.dirname(os.path.abspath(fname))
+                self._ovr_models = []
+                total_trees = 0
+                importances: List[np.ndarray] = []
+                for part_name in parts:
+                    part_path = os.path.join(base_dir, part_name)
+                    if not os.path.isfile(part_path):
+                        raise FileNotFoundError(f"Missing multiclass part file: {part_path}")
+                    part = CatBoost()
+                    part.load_model(part_path, format)
+                    self._ovr_models.append(part)
+                    total_trees += part.tree_count_
+                    if part.feature_importances_ is not None:
+                        importances.append(part.feature_importances_)
+                first = self._ovr_models[0]
+                self.feature_names_ = first.feature_names_
+                self.n_features_in_ = first.n_features_in_
+                self.tree_count_ = total_trees
+                self.feature_importances_ = np.mean(importances, axis=0) if importances else None
+                self.loss_function = "MultiClass"
+                self.is_fitted_ = True
+            else:
+                self._is_multiclass = False
+                self._ovr_models = []
+                super().load_model(fname, format)
+                self.is_fitted_ = True
+        else:
+            # No sidecar: legacy single-file model; assume binary [0, 1].
+            try:
+                super().load_model(fname, format)
+            except OSError as exc:
+                if self._find_orphan_parts(fname):
+                    raise ValueError(
+                        f"'{fname}' looks like a multiclass CatBoostClassifier whose "
+                        f"metadata sidecar ({self._sidecar_path(fname)}) is missing. "
+                        "Cannot load: the sidecar records the class list and part layout."
+                    ) from exc
+                raise
+            self.classes_ = np.array([0.0, 1.0], dtype=np.float32)
+            self._is_multiclass = False
+            self._ovr_models = []
+            self.cat_features_ = []
+            self.cat_mappings_ = {}
+        return self
+

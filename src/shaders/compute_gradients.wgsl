@@ -38,7 +38,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
             g = yp - yt;
             h = 1.0;
         }
-        case 1u, 3u: { // Logloss / CrossEntropy
+        case 1u: { // Logloss: g = p - yt, h = p(1-p)
             let p = sigmoid(yp);
             g = p - yt;
             h = max(p * (1.0 - p), 1.0e-16);
@@ -53,6 +53,31 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
                 g = 0.0;
             }
             h = 1.0;
+        }
+        case 3u: { // CrossEntropy: soft labels, yt clamped to [0, 1]
+            let p = sigmoid(yp);
+            g = p - clamp(yt, 0.0, 1.0);
+            h = max(p * (1.0 - p), 1.0e-16);
+        }
+        case 4u: { // Huber: g = diff (|diff| <= delta), else delta * sign(diff); h = 1.0
+            var delta: f32 = 1.0;
+            if (params.param1 > 0.0) {
+                delta = params.param1;
+            }
+            let diff = yp - yt;
+            if (abs(diff) <= delta) {
+                g = diff;
+            } else if (diff > 0.0) {
+                g = delta;
+            } else {
+                g = -delta;
+            }
+            h = 1.0;
+        }
+        case 6u: { // MultiClass (scalar fallback): binary logit, same as Logloss
+            let p = sigmoid(yp);
+            g = p - yt;
+            h = max(p * (1.0 - p), 1.0e-16);
         }
         default: {
             g = yp - yt;

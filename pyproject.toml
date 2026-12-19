@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "catboost-webgpu"
-version = "0.1.0"
+version = "0.1.2"
 description = "WebGPU-accelerated CatBoost for Python, written in Rust with automatic CPU fallback"
 readme = "README.md"
 requires-python = ">=3.9"

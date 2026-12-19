@@ -140,7 +140,7 @@ def cv(
 
     if as_pandas and HAS_PANDAS:
         df = pd.DataFrame(result_dict)
-        df.set_index("iterations", inplace=True)
+        df = df.set_index("iterations")
         return df
 
     return result_dict

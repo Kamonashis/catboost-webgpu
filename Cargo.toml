@@ -1,6 +1,6 @@
 [package]
 name = "catboost-webgpu"
-version = "0.1.0"
+version = "0.1.2"
 edition = "2021"
 authors = ["Kamonashis and contributors"]
 description = "High-performance CatBoost implementation in Rust with WebGPU acceleration and automatic CPU fallback"

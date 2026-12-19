@@ -402,11 +402,16 @@ impl WebGpuEngine {
     }
 
     /// Dispatches on-device loss gradient and hessian computation.
+    ///
+    /// `param1` carries the first loss parameter (e.g. Huber `delta`);
+    /// pass 0.0 for losses without parameters (the shader then applies
+    /// its built-in default, e.g. Huber delta = 1.0).
     pub fn compute_gradients_gpu(
         &self,
         y_true: &[f32],
         y_pred: &[f32],
         loss_type: u32,
+        param1: f32,
         gradients: &mut [f32],
         hessians: &mut [f32],
     ) -> Result<(), DeviceError> {
@@ -426,7 +431,7 @@ impl WebGpuEngine {
         let uniforms = GradientUniforms {
             num_samples: n as u32,
             loss_type,
-            param1: 0.0,
+            param1,
             param2: 0.0,
         };
 
@@ -1048,6 +1053,145 @@ mod tests {
 
         for (gp, cp) in gpu_preds.iter().zip(cpu_preds.iter()) {
             assert!((gp - cp).abs() < 1e-5);
+        }
+    }
+
+    /// B4 regression: GPU gradient/hessian kernel must match the CPU
+    /// `LossFunction::gradient_hessian` reference for every loss type,
+    /// including Huber (4, with delta via param1) and MultiClass (6),
+    /// and the CrossEntropy (3) soft-label clamp.
+    #[test]
+    fn test_compute_gradients_consistency() {
+        use crate::objective::{
+            CrossEntropy, HuberLoss, Logloss, MAELoss, MultiClassLoss, RMSELoss,
+        };
+        use crate::traits::LossFunction;
+
+        let engine = WebGpuEngine::new();
+        if !engine.is_gpu() {
+            eprintln!("no GPU available; skipping compute_gradients consistency test");
+            return;
+        }
+
+        let n = 600usize; // > 256: spans multiple workgroups
+        let mut y_true = vec![0.0f32; n];
+        let mut y_pred = vec![0.0f32; n];
+        for i in 0..n {
+            // Soft labels in [0.05, 0.95], with a few out-of-range values
+            // (1.25) to exercise the CrossEntropy clamp(y_true, 0, 1).
+            y_true[i] = if i % 97 == 0 {
+                1.25
+            } else {
+                0.5 + 0.45 * ((i as f32 * 0.7).sin())
+            };
+            // Wide prediction range so |yp - yt| crosses the Huber delta
+            // (1.5) on both sides.
+            y_pred[i] = ((i as f32) * 0.31).sin() * 2.0 + 0.25 * (((i % 7) as f32) / 7.0);
+        }
+
+        let cases: Vec<(u32, Box<dyn LossFunction>, f32)> = vec![
+            (0, Box::new(RMSELoss), 0.0),
+            (1, Box::new(Logloss), 0.0),
+            (2, Box::new(MAELoss), 0.0),
+            (3, Box::new(CrossEntropy), 0.0),
+            (4, Box::new(HuberLoss::new(1.5)), 1.5),
+            (6, Box::new(MultiClassLoss::new(3)), 0.0),
+        ];
+
+        for (loss_type, loss, param1) in cases {
+            let mut g = vec![f32::NAN; n];
+            let mut h = vec![f32::NAN; n];
+            engine
+                .compute_gradients_gpu(&y_true, &y_pred, loss_type, param1, &mut g, &mut h)
+                .unwrap();
+            for i in 0..n {
+                let (rg, rh) = loss.gradient_hessian(y_true[i], y_pred[i]);
+                assert!(
+                    (g[i] - rg).abs() < 1e-4,
+                    "loss_type={} sample={}: gpu g={} ref g={} (yt={} yp={})",
+                    loss_type,
+                    i,
+                    g[i],
+                    rg,
+                    y_true[i],
+                    y_pred[i]
+                );
+                assert!(
+                    (h[i] - rh).abs() < 1e-4,
+                    "loss_type={} sample={}: gpu h={} ref h={} (yt={} yp={})",
+                    loss_type,
+                    i,
+                    h[i],
+                    rh,
+                    y_true[i],
+                    y_pred[i]
+                );
+            }
+        }
+    }
+
+    /// B3 guard: the histogram dispatch is 2D (x = samples, y = features).
+    /// num_samples > 256 forces multiple workgroups along x; the GPU output
+    /// must still match the CPU reference layout exactly.
+    #[test]
+    fn test_compute_histograms_multi_workgroup() {
+        let engine = WebGpuEngine::new();
+        let cpu_engine = CpuEngine::new();
+
+        let num_samples = 600; // > 256: multiple workgroups along x
+        let num_features = 8;
+        let num_leaves = 4;
+        let max_bins = 16;
+
+        let mut binned_data = vec![0u8; num_samples * num_features];
+        let mut leaf_indices = vec![0u32; num_samples];
+        let mut gradients = vec![0.0f32; num_samples];
+        let mut hessians = vec![0.0f32; num_samples];
+        for i in 0..num_samples {
+            let s = (42u32.wrapping_mul(1103515245).wrapping_add(i as u32)) % 256;
+            for f in 0..num_features {
+                binned_data[i * num_features + f] =
+                    (s as u8).wrapping_add(f as u8).wrapping_mul(3) % max_bins as u8;
+            }
+            leaf_indices[i] = (i as u32).rem_euclid(num_leaves as u32);
+            gradients[i] = ((i % 13) as f32 - 6.0) * 0.25;
+            hessians[i] = 0.5 + ((i % 5) as f32) * 0.25;
+        }
+
+        let gpu_hist = engine.compute_histograms(
+            &binned_data,
+            &leaf_indices,
+            &gradients,
+            &hessians,
+            num_samples,
+            num_features,
+            num_leaves,
+            max_bins,
+        );
+        let cpu_hist = cpu_engine.compute_histograms(
+            &binned_data,
+            &leaf_indices,
+            &gradients,
+            &hessians,
+            num_samples,
+            num_features,
+            num_leaves,
+            max_bins,
+        );
+
+        assert_eq!(gpu_hist.len(), cpu_hist.len());
+        assert!(
+            !gpu_hist.iter().any(|v| v.is_nan() || v.is_infinite()),
+            "GPU produced NaN/Inf histograms"
+        );
+        for (i, (g, c)) in gpu_hist.iter().zip(cpu_hist.iter()).enumerate() {
+            assert!(
+                (g - c).abs() < 1e-3,
+                "histogram mismatch at index {}: gpu={} cpu={}",
+                i,
+                g,
+                c
+            );
         }
     }
 }
