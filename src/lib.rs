@@ -498,10 +498,13 @@ mod python_bindings {
             early_stopping_rounds=None,
             task_type=None,
             verbose=0,
-            seed=42
+            seed=42,
+            gpu_timeout_s=60,
+            allow_cpu_fallback=true
         ))]
         pub fn fit(
             &mut self,
+            py: Python<'_>,
             pool: &PyPool,
             eval_set: Option<&PyPool>,
             iterations: usize,
@@ -517,6 +520,8 @@ mod python_bindings {
             task_type: Option<&str>,
             verbose: usize,
             seed: u64,
+            gpu_timeout_s: u64,
+            allow_cpu_fallback: bool,
         ) -> PyResult<()> {
             let bagging_type = if let Some(temp) = bagging_temperature {
                 BaggingType::Bayesian {
@@ -550,19 +555,41 @@ mod python_bindings {
                 verbose,
             };
 
-            // Hardware backend selection:
-            // CRITICAL: Automatically detects available WebGPU device via device::get_or_init_gpu_context(),
-            // running on WebGpuEngine if available, and seamlessly falling back to CpuEngine
-            // without requiring the user to specify task_type.
+            // Hardware backend selection: auto-detect a working WebGPU device and
+            // fall back to CPU without requiring task_type. The decision is logged once
+            // per process; strict mode (allow_cpu_fallback=False) raises afterwards if
+            // the GPU was unavailable or errored mid-run.
+            crate::device::ensure_device_decision_logged();
+            // Release the GIL for the duration of the training run so other Python
+            // threads (or this thread's non-native work) are not starved by rayon.
+            let ensemble = py.allow_threads(|| -> PyResult<_> {
             let backend: Arc<dyn ComputeBackend> = match task_type {
                 Some(t) if t.eq_ignore_ascii_case("cpu") => Arc::new(CpuEngine::new()),
-                Some(t) if t.eq_ignore_ascii_case("gpu") => Arc::new(WebGpuEngine::new()),
-                _ => {
-                    // Auto-detection: WebGpuEngine::new() automatically queries get_or_init_gpu_context()
-                    // and falls back gracefully to CpuEngine.
-                    Arc::new(WebGpuEngine::new())
+                Some(t) if t.eq_ignore_ascii_case("gpu") => {
+                    let engine = WebGpuEngine::new();
+                    if !engine.is_gpu() {
+                        let reason = crate::device::gpu_fallback_reason();
+                        return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+                            "task_type='GPU' requested but no usable GPU: {}.                              Use task_type='CPU' to run on the CPU, or omit task_type to auto-fallback.",
+                            if reason.is_empty() {
+                                "no adapter/device found (check Vulkan drivers, or run 'catboost_webgpu.diagnostics()')".to_string()
+                            } else {
+                                reason
+                            }
+                        )));
+                    }
+                    Arc::new(engine)
                 }
+                _ => Arc::new(WebGpuEngine::new()),
             };
+            // Per-run GPU watchdog + strictness for thread-local flags below.
+            let _prev_timeout = crate::device::set_gpu_timeout_s(gpu_timeout_s.max(1));
+            let _prev_strict = crate::device::set_strict_gpu(!allow_cpu_fallback);
+            let _restore = ScopeGuard {
+                timeout: _prev_timeout,
+                strict: _prev_strict,
+            };
+            crate::device::clear_cpu_fallback();
 
             let group_sizes = if let Some(groups) = &pool.dataset.group_ids {
                 compute_group_sizes(groups)
@@ -573,6 +600,7 @@ mod python_bindings {
             let loss_box = parse_loss_function(loss_function, &group_sizes)
                 .map_err(|e| pyo3::exceptions::PyValueError::new_err(e))?;
 
+            let backend_is_gpu = backend.is_gpu();
             let engine = BoostingEngine::with_backend(config, backend);
 
             let val_binned = if let Some(e) = eval_set {
@@ -607,6 +635,32 @@ mod python_bindings {
                 eval_set.map(|e| e.dataset.num_samples()),
                 loss_box.as_ref(),
             );
+
+            // Strict mode (allow_cpu_fallback=False): surface any GPU problem instead
+            // of silently returning CPU-computed results.
+            if !allow_cpu_fallback && !task_type.map_or(false, |t| t.eq_ignore_ascii_case("cpu")) {
+                if !backend_is_gpu {
+                    let reason = crate::device::gpu_fallback_reason();
+                    return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+                        "allow_cpu_fallback=False but training did not run on the GPU: {}",
+                        if reason.is_empty() {
+                            "no usable GPU device".to_string()
+                        } else {
+                            reason
+                        }
+                    )));
+                }
+                let fallback = crate::device::cpu_fallback_reason();
+                if !fallback.is_empty() {
+                    return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+                        "GPU error during fit (allow_cpu_fallback=False): {}.                          Retry with allow_cpu_fallback=True to warn and continue on CPU,                          or fit with task_type='CPU'.",
+                        fallback
+                    )));
+                }
+            }
+
+                Ok(ensemble)
+            })?;
 
             let catboost_model = CatBoostModel::new(
                 ensemble.trees,
@@ -871,9 +925,34 @@ mod python_bindings {
         }
     }
 
+    /// Restores the per-run thread-local GPU settings when fit returns.
+    struct ScopeGuard {
+        timeout: u64,
+        strict: bool,
+    }
+    impl Drop for ScopeGuard {
+        fn drop(&mut self) {
+            crate::device::set_gpu_timeout_s(self.timeout);
+            crate::device::set_strict_gpu(self.strict);
+        }
+    }
+
     #[pyfunction]
     pub fn is_webgpu_available() -> bool {
         rust_is_webgpu_available()
+    }
+
+    /// Returns the reason recorded for a CPU fallback during the last native run
+    /// (empty string if the run completed fully on the requested device).
+    #[pyfunction]
+    pub fn get_gpu_fallback_reason() -> String {
+        crate::device::cpu_fallback_reason()
+    }
+
+    /// Returns why GPU initialization failed (empty string if GPU init succeeded).
+    #[pyfunction]
+    pub fn get_gpu_init_failure() -> String {
+        crate::device::gpu_fallback_reason()
     }
 
     #[pyfunction]
@@ -884,6 +963,8 @@ mod python_bindings {
         dict.set_item("backend", info.backend)?;
         dict.set_item("device_type", info.device_type)?;
         dict.set_item("is_gpu", info.is_gpu)?;
+        dict.set_item("source", info.source)?;
+        dict.set_item("reason", info.reason)?;
         dict.set_item("max_buffer_size", info.max_buffer_size)?;
         dict.set_item(
             "max_compute_workgroup_size_x",
@@ -906,6 +987,8 @@ mod python_bindings {
         m.add_class::<PyModel>()?;
         m.add_function(wrap_pyfunction!(is_webgpu_available, m)?)?;
         m.add_function(wrap_pyfunction!(get_device_info, m)?)?;
+        m.add_function(wrap_pyfunction!(get_gpu_fallback_reason, m)?)?;
+        m.add_function(wrap_pyfunction!(get_gpu_init_failure, m)?)?;
         Ok(())
     }
 }

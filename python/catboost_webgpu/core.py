@@ -18,7 +18,13 @@ except ImportError:
                 setattr(self, k, v)
             return self
 
-from catboost_webgpu._core import PyModel, PyPool, get_device_info, is_webgpu_available
+from catboost_webgpu._core import (
+    PyModel,
+    PyPool,
+    get_device_info,
+    get_gpu_fallback_reason,
+    is_webgpu_available,
+)
 from catboost_webgpu.pool import Pool
 
 
@@ -44,6 +50,8 @@ class CatBoost(BaseEstimator):
         one_hot_max_size: int = 64,
         cat_features: Optional[Sequence[Union[int, str]]] = None,
         eval_metric: Optional[str] = None,
+        allow_cpu_fallback: bool = True,
+        gpu_timeout_s: float = 60,
         **kwargs: Any,
     ) -> None:
         self.iterations = iterations
@@ -62,6 +70,15 @@ class CatBoost(BaseEstimator):
         self.one_hot_max_size = one_hot_max_size
         self.cat_features = cat_features
         self.eval_metric = eval_metric
+        # CI / headless override: CATBOOST_WEBGPU_TASK_TYPE forces the backend
+        # (e.g. "CPU") when task_type is not explicitly set.
+        if self.task_type is None:
+            import os as _os
+            env_task = _os.environ.get("CATBOOST_WEBGPU_TASK_TYPE")
+            if env_task:
+                self.task_type = env_task
+        self.allow_cpu_fallback = allow_cpu_fallback
+        self.gpu_timeout_s = gpu_timeout_s
         self._kwargs = kwargs
 
         self._model: Optional[PyModel] = None
@@ -93,6 +110,8 @@ class CatBoost(BaseEstimator):
             "one_hot_max_size": self.one_hot_max_size,
             "cat_features": self.cat_features,
             "eval_metric": self.eval_metric,
+            "allow_cpu_fallback": self.allow_cpu_fallback,
+            "gpu_timeout_s": self.gpu_timeout_s,
         }
         params.update(self._kwargs)
         return params
@@ -181,7 +200,22 @@ class CatBoost(BaseEstimator):
             task_type=self.task_type,
             verbose=v_int,
             seed=self.random_seed,
+            gpu_timeout_s=int(self.gpu_timeout_s),
+            allow_cpu_fallback=self.allow_cpu_fallback,
         )
+
+        # Surface GPU problems: a CPU fallback that was not requested strictly
+        # already raised in the native layer; otherwise warn with the original error.
+        gpu_reason = get_gpu_fallback_reason()
+        requested_cpu = str(self.task_type or "").upper().startswith("CPU")
+        if gpu_reason and not requested_cpu and self.allow_cpu_fallback:
+            import warnings as _warnings
+            _warnings.warn(
+                f"GPU error during fit, results computed on CPU: {gpu_reason}. "
+                "Set allow_cpu_fallback=False to raise instead, or task_type='CPU' to skip the GPU.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
 
         self.is_fitted_ = True
         self.cat_features_ = train_pool.cat_features

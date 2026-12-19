@@ -93,11 +93,48 @@ class CatBoostClassifier(CatBoost, ClassifierMixin):
                 raise ValueError("y cannot be None when X is not a Pool")
             y_arr = np.asarray(y)
 
+        # Reject NaN/inf labels early: np.unique would silently absorb them as
+        # extra "classes" (and the == comparison below would never match them).
+        if isinstance(y_arr, np.ndarray) and np.issubdtype(y_arr.dtype, np.number):
+            if np.isnan(y_arr).any():
+                raise ValueError(
+                    "Label contains NaN values; remove or impute them before fitting"
+                )
+            if np.isinf(y_arr).any():
+                raise ValueError(
+                    "Label contains infinite values; clip or remove them before fitting"
+                )
+
         self.classes_ = np.unique(y_arr)
         num_classes = len(self.classes_)
 
         if num_classes < 2:
             raise ValueError(f"Classifier requires at least 2 distinct classes, found {num_classes}")
+
+        # 'MultiClass:classes:K' must agree with the actual class count --
+        # the native layer would otherwise silently build a K-class loss
+        # around a target with a different number of classes.
+        lf = (self.loss_function or "")
+        if lf.lower().startswith("multiclass"):
+            parts = lf.split(":")
+            if len(parts) >= 3 and parts[1].lower() == "classes":
+                try:
+                    declared_k = int(parts[2])
+                except ValueError:
+                    raise ValueError(
+                        f"Invalid loss_function '{lf}': class count must be an integer, got '{parts[2]}'"
+                    )
+                if declared_k != num_classes:
+                    raise ValueError(
+                        f"loss_function '{lf}' declares {declared_k} classes but the label "
+                        f"has {num_classes} distinct classes"
+                    )
+            elif num_classes != 2:
+                # 'MultiClass' without explicit K defaults to 2 natively
+                raise ValueError(
+                    f"loss_function '{lf}' defaults to 2 classes natively but the label has "
+                    f"{num_classes} distinct classes; use 'MultiClass:classes:{num_classes}'"
+                )
 
         if num_classes == 2:
             # Binary classification

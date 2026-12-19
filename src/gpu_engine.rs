@@ -173,9 +173,21 @@ fn map_and_read_buffer<T: bytemuck::Pod>(
     slice.map_async(wgpu::MapMode::Read, move |res| {
         let _ = tx.send(res);
     });
+    // Watchdog: bounded wait instead of hanging forever on a wedged GPU/driver.
+    let timeout_s = super::device::gpu_timeout_s();
     device
-        .poll(wgpu::PollType::wait_indefinitely())
-        .map_err(|e| DeviceError::MicroProbeFailed(format!("Device poll failed: {:?}", e)))?;
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(std::time::Duration::from_secs(timeout_s)),
+        })
+        .map_err(|e| {
+            let detail = format!("poll error: {:?}", e);
+            if detail.to_lowercase().contains("timeout") {
+                DeviceError::Timeout { timeout_s, detail }
+            } else {
+                DeviceError::MicroProbeFailed(detail)
+            }
+        })?;
 
     futures::executor::block_on(rx)
         .map_err(|e| DeviceError::MicroProbeFailed(format!("Channel error: {:?}", e)))?
@@ -219,7 +231,12 @@ impl WebGpuEngine {
                         name,
                     };
                 }
-                Err(_err) => {}
+                Err(err) => {
+                    super::device::record_cpu_fallback(format!(
+                        "GPU pipeline creation failed: {}",
+                        err
+                    ));
+                }
             }
         }
 
@@ -363,13 +380,20 @@ impl WebGpuEngine {
         l2_leaf_reg: f32,
     ) -> Option<SplitCandidate> {
         if self.is_gpu() {
-            if let Ok(scores) = self.evaluate_splits_gpu(
+            let gpu_scores = self.evaluate_splits_gpu(
                 histograms,
                 num_features,
                 num_leaves,
                 max_bins,
                 l2_leaf_reg,
-            ) {
+            );
+            if let Err(ref e) = gpu_scores {
+                super::device::record_cpu_fallback(format!(
+                    "GPU split evaluation failed: {}",
+                    e
+                ));
+            }
+            if let Ok(scores) = gpu_scores {
                 let mut best_cand: Option<SplitCandidate> = None;
                 for f in 0..num_features {
                     for b in 0..(max_bins.saturating_sub(1)) {
@@ -693,8 +717,16 @@ impl ComputeBackend for WebGpuEngine {
             encoder.copy_buffer_to_buffer(&hist_buf, 0, &staging_buf, 0, hist_bytes);
             queue.submit(Some(encoder.finish()));
 
-            if let Ok(res) = map_and_read_to_vec::<f32>(device, &staging_buf, total_floats) {
-                return res;
+            match map_and_read_to_vec::<f32>(device, &staging_buf, total_floats) {
+                Ok(res) => return res,
+                Err(e) => {
+                    // Record the original GPU error; Python surfaces it as a warning
+                    // (allow_cpu_fallback=True) or raises (False) after the run.
+                    super::device::record_cpu_fallback(format!(
+                        "GPU histogram readback failed: {}",
+                        e
+                    ));
+                }
             }
         }
 
@@ -813,8 +845,12 @@ impl ComputeBackend for WebGpuEngine {
             encoder.copy_buffer_to_buffer(&leaf_buf, 0, &staging_buf, 0, leaf_bytes);
             queue.submit(Some(encoder.finish()));
 
-            if map_and_read_buffer::<u32>(device, &staging_buf, leaf_indices).is_ok() {
-                return;
+            match map_and_read_buffer::<u32>(device, &staging_buf, leaf_indices) {
+                Ok(()) => return,
+                Err(e) => super::device::record_cpu_fallback(format!(
+                    "GPU leaf partition readback failed: {}",
+                    e
+                )),
             }
         }
 
@@ -934,8 +970,12 @@ impl ComputeBackend for WebGpuEngine {
             encoder.copy_buffer_to_buffer(&pred_buf, 0, &staging_buf, 0, pred_bytes);
             queue.submit(Some(encoder.finish()));
 
-            if map_and_read_buffer::<f32>(device, &staging_buf, predictions).is_ok() {
-                return;
+            match map_and_read_buffer::<f32>(device, &staging_buf, predictions) {
+                Ok(()) => return,
+                Err(e) => super::device::record_cpu_fallback(format!(
+                    "GPU prediction update readback failed: {}",
+                    e
+                )),
             }
         }
 
@@ -1063,7 +1103,7 @@ mod tests {
     #[test]
     fn test_compute_gradients_consistency() {
         use crate::objective::{
-            CrossEntropy, HuberLoss, Logloss, MAELoss, MultiClassLoss, RMSELoss,
+            CrossEntropy, HuberLoss, Logloss, MAELoss, MAPELoss, MultiClassLoss, RMSELoss,
         };
         use crate::traits::LossFunction;
 
@@ -1095,6 +1135,7 @@ mod tests {
             (2, Box::new(MAELoss), 0.0),
             (3, Box::new(CrossEntropy), 0.0),
             (4, Box::new(HuberLoss::new(1.5)), 1.5),
+            (5, Box::new(MAPELoss), 0.0),
             (6, Box::new(MultiClassLoss::new(3)), 0.0),
         ];
 

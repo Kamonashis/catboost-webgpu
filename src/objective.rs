@@ -839,3 +839,102 @@ pub fn create_loss_function(name: &str) -> Result<Box<dyn LossFunction>, String>
         _ => Err(format!("Unknown loss function: {}", name)),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EPS: f32 = 1e-5;
+
+    #[test]
+    fn rmse_analytic_gradient_hessian() {
+        // L = 0.5*(yp-yt)^2  ->  g = yp-yt, h = 1
+        let (g, h) = RMSELoss.gradient_hessian(3.0, 5.0);
+        assert!((g - 2.0).abs() < EPS && (h - 1.0).abs() < EPS);
+        let (g, h) = RMSELoss.gradient_hessian(5.0, 3.0);
+        assert!((g + 2.0).abs() < EPS && (h - 1.0).abs() < EPS);
+        let (g, _) = RMSELoss.gradient_hessian(4.0, 4.0);
+        assert!(g.abs() < EPS, "zero residual must give zero gradient");
+    }
+
+    #[test]
+    fn mae_analytic_gradient_hessian() {
+        // g = sign(yp-yt), h = 1
+        let (g, h) = MAELoss.gradient_hessian(3.0, 5.0);
+        assert!((g - 1.0).abs() < EPS && (h - 1.0).abs() < EPS);
+        let (g, h) = MAELoss.gradient_hessian(5.0, 3.0);
+        assert!((g + 1.0).abs() < EPS && (h - 1.0).abs() < EPS);
+        let (g, h) = MAELoss.gradient_hessian(3.0, 3.0);
+        assert!(g.abs() < EPS && (h - 1.0).abs() < EPS);
+    }
+
+    #[test]
+    fn mape_analytic_gradient_hessian() {
+        // g = sign(diff)/max(|yt|,1e-6), h = 1/max(|yt|,1e-6)
+        let (g, h) = MAPELoss.gradient_hessian(3.0, 5.0);
+        assert!((g - 1.0 / 3.0).abs() < EPS && (h - 1.0 / 3.0).abs() < EPS);
+        let (g, h) = MAPELoss.gradient_hessian(3.0, 1.0);
+        assert!((g + 1.0 / 3.0).abs() < EPS && (h - 1.0 / 3.0).abs() < EPS);
+    }
+
+    #[test]
+    fn huber_analytic_gradient_hessian() {
+        let loss = HuberLoss::new(1.5);
+        // |diff| <= delta: quadratic region
+        let (g, h) = loss.gradient_hessian(3.0, 4.0);
+        assert!((g - 1.0).abs() < EPS && (h - 1.0).abs() < EPS);
+        // |diff| > delta: linear region, g = delta * sign(diff)
+        let (g, h) = loss.gradient_hessian(3.0, 10.0);
+        assert!((g - 1.5).abs() < EPS && (h - 1.0).abs() < EPS);
+        let (g, h) = loss.gradient_hessian(10.0, 3.0);
+        assert!((g + 1.5).abs() < EPS && (h - 1.0).abs() < EPS);
+        // default delta = 1.0
+        let (g, _) = HuberLoss::default().gradient_hessian(0.0, 5.0);
+        assert!((g - 1.0).abs() < EPS);
+    }
+
+    #[test]
+    fn logloss_analytic_gradient_hessian() {
+        // p = sigmoid(yp), g = p - yt, h = p(1-p); y_true is NOT clamped
+        let (g, h) = Logloss.gradient_hessian(0.5, 0.0);
+        assert!(g.abs() < EPS, "p=0.5, yt=0.5 -> g=0, got {g}");
+        assert!((h - 0.25).abs() < EPS, "p(1-p)=0.25, got {h}");
+        let (g, h) = Logloss.gradient_hessian(1.0, 0.0);
+        assert!((g + 0.5).abs() < EPS && (h - 0.25).abs() < EPS);
+    }
+
+    #[test]
+    fn cross_entropy_clamps_y_true() {
+        // labels outside [0, 1] are clamped
+        let (g, h) = CrossEntropy.gradient_hessian(2.0, 0.0);
+        assert!((g + 0.5).abs() < EPS, "yt clamped to 1 -> g = 0.5-1 = -0.5, got {g}");
+        assert!((h - 0.25).abs() < EPS);
+        let (g, _) = CrossEntropy.gradient_hessian(-1.0, 0.0);
+        assert!((g - 0.5).abs() < EPS, "yt clamped to 0 -> g = 0.5, got {g}");
+    }
+
+    #[test]
+    fn multiclass_analytic_gradient_hessian() {
+        // scalar fallback: p = sigmoid(yp), g = p - yt, h = p(1-p)
+        let loss = MultiClassLoss::new(3);
+        let (g, h) = loss.gradient_hessian(1.0, 0.0);
+        assert!((g + 0.5).abs() < EPS && (h - 0.25).abs() < EPS);
+        let (g, h) = loss.gradient_hessian(0.0, 0.0);
+        assert!((g - 0.5).abs() < EPS && (h - 0.25).abs() < EPS);
+    }
+
+    #[test]
+    fn logistic_gradient_matches_numeric_derivative() {
+        // finite-difference check of dL/dyp for Logloss at a generic point
+        let (yt, yp) = (0.7f32, 0.35f32);
+        let eps = 1e-3f32;
+        let lp = |p: f32| -> f32 {
+            let s = sigmoid(p);
+            -(yt * s.ln() + (1.0 - yt) * (1.0 - s).ln())
+        };
+        let numeric = (lp(yp + eps) - lp(yp - eps)) / (2.0 * eps);
+        let (g, _) = Logloss.gradient_hessian(yt, yp);
+        assert!((g - numeric).abs() < 1e-3,
+            "analytic g={g} vs numeric {numeric}");
+    }
+}

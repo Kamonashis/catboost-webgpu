@@ -585,3 +585,83 @@ impl CatBoostModel {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::traits::{SplitCondition, SplitType};
+
+    fn split(feature_idx: usize, thr: f32) -> SplitCondition {
+        SplitCondition {
+            feature_idx,
+            bin_threshold: 0,
+            continuous_threshold: thr,
+            split_type: SplitType::Numerical,
+        }
+    }
+
+    /// Two hand-built trees; every expected value below is computed by hand.
+    fn hand_model() -> CatBoostModel {
+        // Tree A (depth 1, split on feature 0 at 1.0):
+        //   sample[0] <= 1.0 -> leaf 0 (0.25); > 1.0 -> leaf 1 (-0.5)
+        let tree_a = ObliviousTree::new(1, vec![split(0, 1.0)], vec![0.25, -0.5]);
+        // Tree B (depth 2, splits on features 0 @ 1.0 and 1 @ -1.0):
+        //   leaf bit d set when sample[split_d] > threshold
+        let tree_b = ObliviousTree::new(
+            2,
+            vec![split(0, 1.0), split(1, -1.0)],
+            vec![1.0, 2.0, 3.0, 4.0],
+        );
+        CatBoostModel::new(
+            vec![tree_a, tree_b],
+            0.5,  // learning_rate
+            1.0,  // base_score
+            vec!["f0".into(), "f1".into()],
+            vec![vec![], vec![]],
+            "RMSE".to_string(),
+        )
+    }
+
+    #[test]
+    fn hand_computed_continuous_predict() {
+        let m = hand_model();
+        // [2.0, 0.0]: A: 2>1 -> -0.5 ; B: bit0(2>1)=1, bit1(0>-1)=2 -> leaf 3 -> 4.0
+        // pred = 1 + 0.5*(-0.5) + 0.5*4.0 = 2.75
+        assert!((m.predict(&[2.0, 0.0]) - 2.75).abs() < 1e-6);
+
+        // [0.5, 0.0]: A: <=1 -> 0.25 ; B: bit0=0, bit1=2 -> leaf 2 -> 3.0
+        // pred = 1 + 0.5*0.25 + 0.5*3.0 = 2.625
+        assert!((m.predict(&[0.5, 0.0]) - 2.625).abs() < 1e-6);
+
+        // [2.0, -5.0]: A -> -0.5 ; B: bit0=1, bit1(-5>-1? no)=0 -> leaf 1 -> 2.0
+        // pred = 1 + 0.5*(-0.5) + 0.5*2.0 = 1.75
+        assert!((m.predict(&[2.0, -5.0]) - 1.75).abs() < 1e-6);
+
+        // [0.0, -5.0]: A -> 0.25 ; B: leaf 0 -> 1.0
+        // pred = 1 + 0.5*0.25 + 0.5*1.0 = 1.625
+        assert!((m.predict(&[0.0, -5.0]) - 1.625).abs() < 1e-6);
+    }
+
+    #[test]
+    fn hand_computed_batch_predict_matches_single() {
+        let m = hand_model();
+        let samples = [2.0, 0.0, 0.5, 0.0, 2.0, -5.0, 0.0, -5.0];
+        let batch = m.predict_batch(&samples, 4);
+        let expected = [2.75, 2.625, 1.75, 1.625];
+        assert_eq!(batch.len(), 4);
+        for (b, e) in batch.iter().zip(expected) {
+            assert!((b - e).abs() < 1e-6, "batch {b} != {e}");
+        }
+    }
+
+    #[test]
+    fn hand_computed_binned_predict_matches_continuous() {
+        // With bin_threshold=0 everywhere, byte values > 0 behave like
+        // continuous values above threshold, so results must agree.
+        let m = hand_model();
+        assert!((m.predict_binned(&[1, 1]) - 2.75).abs() < 1e-6);
+        assert!((m.predict_binned(&[0, 1]) - 2.625).abs() < 1e-6);
+        assert!((m.predict_binned(&[1, 0]) - 1.75).abs() < 1e-6);
+        assert!((m.predict_binned(&[0, 0]) - 1.625).abs() < 1e-6);
+    }
+}

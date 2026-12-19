@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Iterable, List, Optional, Sequence, Union
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Union
 import numpy as np
 
 try:
@@ -13,6 +13,66 @@ except ImportError:
     HAS_PANDAS = False
 
 from catboost_webgpu._core import PyPool
+
+
+def _validate_matrix(X: np.ndarray) -> None:
+    """X must be 2-D, non-empty, and free of inf (NaN is allowed)."""
+    if X.ndim != 2:
+        raise ValueError(f"Feature matrix must be 2-D, got {X.ndim}-D array")
+    if X.shape[0] == 0 or X.shape[1] == 0:
+        raise ValueError("Feature matrix is empty; need at least 1 sample and 1 feature")
+    if np.isinf(X).any():
+        bad = np.argwhere(np.isinf(X))[0]
+        raise ValueError(
+            f"Feature matrix contains infinite values (at row {bad[0]}, column {bad[1]}); "
+            "replace or drop them before fitting"
+        )
+
+
+def _validate_label(y: np.ndarray) -> None:
+    """Labels must not contain NaN/inf (regression and classification both choke on them)."""
+    if np.isnan(y).any():
+        raise ValueError(
+            "Label contains NaN values; remove or impute them before fitting"
+        )
+    if np.isinf(y).any():
+        raise ValueError(
+            "Label contains infinite values; clip or remove them before fitting"
+        )
+
+
+def _validate_weight(w: np.ndarray, n_samples: int) -> None:
+    if len(w) != n_samples:
+        raise ValueError(
+            f"sample_weight length {len(w)} does not match number of samples {n_samples}"
+        )
+    if not np.isfinite(w).all():
+        raise ValueError("sample_weight contains NaN/inf values; weights must be finite")
+    if (w < 0).any():
+        raise ValueError("sample_weight must be non-negative")
+
+
+def _validate_group_id(g: np.ndarray, n_samples: int) -> None:
+    if len(g) != n_samples:
+        raise ValueError(
+            f"group_id length {len(g)} does not match number of samples {n_samples}"
+        )
+    # Rust ranks consecutive runs of identical ids; a group id reappearing
+    # after another id would silently split into multiple queries.
+    if n_samples > 1:
+        g_arr = np.asarray(g).ravel()
+        changes = np.flatnonzero(g_arr[1:] != g_arr[:-1]) + 1
+        seen: set = set()
+        prev_change = 0
+        for c in list(changes) + [n_samples]:
+            if int(g_arr[prev_change]) in seen:
+                raise ValueError(
+                    "group_id must be contiguous: group "
+                    f"{int(g_arr[prev_change])!r} appears in multiple non-adjacent blocks. "
+                    "Sort the dataset by group_id before building the Pool."
+                )
+            seen.add(int(g_arr[prev_change]))
+            prev_change = c
 
 
 class Pool:
@@ -83,10 +143,13 @@ class Pool:
             if parsed_feature_names is None:
                 parsed_feature_names = list(df_columns)
 
-            # Auto-detect category or string columns
+            # Note: object/string columns are NOT auto-detected as categorical.
+            # Declare them via cat_features to get a categorical mapping, or they
+            # are rejected below by name -- silently encoding them as NaN/0 would
+            # corrupt the dataset.
             for idx, col in enumerate(data.columns):
                 dtype = data[col].dtype
-                if dtype.name == "category" or dtype == object or dtype == "string":
+                if dtype.name == "category":
                     cat_feature_indices.append(idx)
 
             # Process explicit cat_features argument
@@ -121,6 +184,13 @@ class Pool:
                         codes = np.array([float(mapping[val]) for val in str_vals], dtype=np.float32)
                     processed_cols.append(codes)
                 else:
+                    col_name = df_columns[idx]
+                    if not pd.api.types.is_numeric_dtype(s):
+                        raise ValueError(
+                            f"Column '{col_name}' has non-numeric dtype ({s.dtype}); "
+                            f"declare it via cat_features to encode it as categorical, "
+                            f"or convert it to numbers first"
+                        )
                     processed_cols.append(pd.to_numeric(s, errors="coerce").fillna(0.0).to_numpy(dtype=np.float32))
 
             X_mat = np.column_stack(processed_cols).astype(np.float32, copy=False)
@@ -186,6 +256,9 @@ class Pool:
         else:
             raise TypeError(f"Unsupported data type for Pool: {type(data)}")
 
+        # Validate features: 2-D, non-empty, no inf (NaN stays supported)
+        _validate_matrix(X_mat)
+
         # 2. Parse label
         y_vec: Optional[np.ndarray] = None
         if label is not None:
@@ -197,6 +270,7 @@ class Pool:
                 raise ValueError(
                     f"Label length {len(y_vec)} does not match number of samples {X_mat.shape[0]}"
                 )
+            _validate_label(y_vec)
 
         # 3. Parse weights
         w_vec: Optional[np.ndarray] = None
@@ -205,6 +279,7 @@ class Pool:
                 w_vec = weight.to_numpy(dtype=np.float32).ravel()
             else:
                 w_vec = np.asarray(weight, dtype=np.float32).ravel()
+            _validate_weight(w_vec, X_mat.shape[0])
 
         # 4. Parse group_id
         g_vec: Optional[np.ndarray] = None
@@ -222,6 +297,7 @@ class Pool:
                     g_vec = codes.astype(np.uint32)
             else:
                 g_vec = np.asarray(g_vals, dtype=np.uint32).ravel()
+            _validate_group_id(g_vec, X_mat.shape[0])
 
         # Build PyPool native extension object
         self._pool = PyPool(

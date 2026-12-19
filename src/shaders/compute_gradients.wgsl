@@ -74,6 +74,18 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
             }
             h = 1.0;
         }
+        case 5u: { // MAPE: g = sign(yp - yt) / max(|yt|, 1e-6), h = 1 / max(|yt|, 1e-6)
+            let denom = max(abs(yt), 1.0e-6);
+            let mape_diff = yp - yt;
+            if (mape_diff > 0.0) {
+                g = 1.0 / denom;
+            } else if (mape_diff < 0.0) {
+                g = -1.0 / denom;
+            } else {
+                g = 0.0;
+            }
+            h = 1.0 / denom;
+        }
         case 6u: { // MultiClass (scalar fallback): binary logit, same as Logloss
             let p = sigmoid(yp);
             g = p - yt;

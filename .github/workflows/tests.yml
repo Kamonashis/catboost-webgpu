@@ -1,0 +1,68 @@
+name: Tests
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  # (1) Rust unit + GPU/CPU consistency tests
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Vulkan (software rasterizer for headless GPU tests)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mesa-vulkan-drivers vulkan-tools libegl1
+      - name: Run Rust tests
+        run: cargo test --release --lib
+
+  # (2) Python suite on llvmpipe/Mesa software Vulkan (GPU path, headless)
+  python-gpu-llvmpipe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install Mesa software Vulkan (lavapipe)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mesa-vulkan-drivers vulkan-tools libegl1
+          vulkaninfo --summary || true
+      - name: Build and install wheel
+        run: |
+          pip install maturin pytest numpy pandas scikit-learn
+          maturin build --release --features python
+          pip install --force-reinstall --no-deps target/wheels/*.whl
+      - name: Run Python suite (GPU via llvmpipe when available)
+        run: |
+          python -c "import catboost_webgpu as cb, json; print(json.dumps(cb.get_device_info(), indent=1))"
+          python -m pytest tests/ -q
+
+  # (3) CPU-only job: proves the fallback works headless with no usable GPU
+  python-cpu-only:
+    runs-on: ubuntu-latest
+    env:
+      # Forces task_type='CPU' for every estimator (see core.py)
+      CATBOOST_WEBGPU_TASK_TYPE: CPU
+      # Headless machine with no Vulkan ICD at all
+      LIBGL_ALWAYS_SOFTWARE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Build and install wheel (no GPU packages installed)
+        run: |
+          pip install maturin pytest numpy pandas scikit-learn
+          maturin build --release --features python
+          pip install --force-reinstall --no-deps target/wheels/*.whl
+      - name: Run Python suite on CPU only
+        run: |
+          python -c "import catboost_webgpu as cb; d = cb.get_device_info(); print('device:', d['name'], 'is_gpu:', d['is_gpu'])"
+          python -m pytest tests/ -q
